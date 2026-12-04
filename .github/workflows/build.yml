@@ -1,0 +1,29 @@
+name: Build appmain.exe
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Compile appmain.cpp
+        run: |
+          cl /nologo /W3 /EHsc /O2 /DUNICODE /D_UNICODE /utf-8 appmain.cpp /Fe:appmain.exe user32.lib gdi32.lib
+
+      - name: Upload appmain.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appmain-exe
+          path: appmain.exe
