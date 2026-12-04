@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <wchar.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 namespace {
 
@@ -52,6 +53,19 @@ void CopyWideString(wchar_t* dest, size_t destCapacity, const wchar_t* src) {
     dest[destCapacity - 1] = L'\0';
 }
 
+// _snwprintf does not guarantee a terminating null character when the
+// output is truncated, so route formatting through this helper instead.
+void FormatWideString(wchar_t* dest, size_t destCapacity, const wchar_t* format, ...) {
+    if (dest == nullptr || destCapacity == 0 || format == nullptr) {
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    _vsnwprintf(dest, destCapacity - 1, format, args);
+    va_end(args);
+    dest[destCapacity - 1] = L'\0';
+}
+
 void AppendMessage(Speaker speaker, const wchar_t* text) {
     if (text == nullptr || text[0] == L'\0') {
         return;
@@ -84,15 +98,15 @@ bool TryEvaluateArithmetic(const wchar_t* input, wchar_t* output, size_t outputC
     }
 
     if (op == L'+') {
-        _snwprintf(output, outputCapacity, L"%.6g です。", left + right);
+        FormatWideString(output, outputCapacity, L"%.6g です。", left + right);
         return true;
     }
     if (op == L'-') {
-        _snwprintf(output, outputCapacity, L"%.6g です。", left - right);
+        FormatWideString(output, outputCapacity, L"%.6g です。", left - right);
         return true;
     }
     if (op == L'*' || op == L'x' || op == L'X') {
-        _snwprintf(output, outputCapacity, L"%.6g です。", left * right);
+        FormatWideString(output, outputCapacity, L"%.6g です。", left * right);
         return true;
     }
     if (op == L'/') {
@@ -100,7 +114,7 @@ bool TryEvaluateArithmetic(const wchar_t* input, wchar_t* output, size_t outputC
             CopyWideString(output, outputCapacity, L"0 では割れません。");
             return true;
         }
-        _snwprintf(output, outputCapacity, L"%.6g です。", left / right);
+        FormatWideString(output, outputCapacity, L"%.6g です。", left / right);
         return true;
     }
 
@@ -125,7 +139,7 @@ void BuildReply(const wchar_t* input, wchar_t* reply, size_t replyCapacity) {
     if (ContainsWide(input, L"時刻") || ContainsWide(input, L"時間") || ContainsWide(input, L"何時")) {
         SYSTEMTIME st;
         GetLocalTime(&st);
-        _snwprintf(
+        FormatWideString(
             reply,
             replyCapacity,
             L"現在時刻は %04d/%02d/%02d %02d:%02d:%02d です。",
@@ -144,7 +158,7 @@ void BuildReply(const wchar_t* input, wchar_t* reply, size_t replyCapacity) {
         ZeroMemory(&ms, sizeof(ms));
         ms.dwLength = sizeof(ms);
         GlobalMemoryStatus(&ms);
-        _snwprintf(
+        FormatWideString(
             reply,
             replyCapacity,
             L"空き物理メモリ: %lu KB / 応答回数: %d",
@@ -246,7 +260,7 @@ void RenderWindow(HWND hwnd, HDC hdc) {
     for (int i = g_messageCount - 1; i >= 0; --i) {
         wchar_t line[kMaxTextLength + 16];
         const wchar_t* prefix = (g_messages[i].speaker == Speaker::User) ? L"YOU: " : L"AI: ";
-        _snwprintf(line, kMaxTextLength + 16, L"%ls%ls", prefix, g_messages[i].text);
+        FormatWideString(line, kMaxTextLength + 16, L"%ls%ls", prefix, g_messages[i].text);
 
         RECT calc = { 0, 0, rcLog.right - rcLog.left - 8, 0 };
         DrawTextW(hdc, line, -1, &calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
@@ -269,8 +283,8 @@ void RenderWindow(HWND hwnd, HDC hdc) {
         y -= 4;
     }
 
-    static const wchar_t* const kQuickLabels[4] = { L"状態", L"時刻", L"12 + 34", L"クリア" };
-    const int quickCount = 4;
+    static const wchar_t* const kQuickLabels[5] = { L"状態", L"時刻", L"12 + 34", L"クリア", L"終了" };
+    const int quickCount = 5;
     const int quickWidth = (rcQuick.right - rcQuick.left - kMargin * (quickCount - 1)) / quickCount;
     for (int i = 0; i < quickCount; ++i) {
         RECT btn = {
@@ -316,7 +330,7 @@ void HandleLeftButtonDown(HWND hwnd, int x, int y) {
 
     if (PtInRect(&rcQuick, pt)) {
         static const wchar_t* const kQuickCommands[4] = { L"状態", L"時刻", L"12 + 34", L"クリア" };
-        const int quickCount = 4;
+        const int quickCount = 5;  // 4 commands + 終了 button
         const int quickWidth = (rcQuick.right - rcQuick.left - kMargin * (quickCount - 1)) / quickCount;
         for (int i = 0; i < quickCount; ++i) {
             RECT btn = {
@@ -326,7 +340,11 @@ void HandleLeftButtonDown(HWND hwnd, int x, int y) {
                 rcQuick.bottom
             };
             if (PtInRect(&btn, pt)) {
-                SubmitInput(hwnd, kQuickCommands[i]);
+                if (i < 4) {
+                    SubmitInput(hwnd, kQuickCommands[i]);
+                } else {
+                    DestroyWindow(hwnd);
+                }
                 return;
             }
         }
@@ -362,10 +380,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         HandleLeftButtonDown(hwnd, static_cast<int>(LOWORD(lParam)), static_cast<int>(HIWORD(lParam)));
         return 0;
 
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        RenderWindow(hwnd, hdc);
+        if (hdc != nullptr) {
+            RenderWindow(hwnd, hdc);
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -380,7 +407,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
 } // namespace
 
-int WINAPI WinMain(
+int WINAPI wWinMain(
     HINSTANCE hInstance,
     HINSTANCE hPrevInstance,
     LPWSTR lpCmdLine,
