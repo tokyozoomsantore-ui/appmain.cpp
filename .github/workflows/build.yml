@@ -1,29 +1,553 @@
-name: Build appmain.exe
+#include <windows.h>
+#include <wchar.h>
+#include <stdio.h>
 
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
+namespace {
 
-jobs:
-  build:
-    runs-on: windows-latest
+const int kMaxMessages    = 64;
+const int kMaxTextLength  = 256;
+const int kMaxInputLength = 128;
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+const int kSendButtonWidth = 64;
+const int kHeaderHeight    = 32;
+const int kQuickBarHeight  = 32;
+const int kInputBarHeight  = 36;
+const int kMargin          = 6;
 
-      - name: Setup MSVC
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x86
+enum SpeakerType {
+    SPEAKER_AI = 0,
+    SPEAKER_USER = 1
+};
 
-      - name: Compile appmain.cpp
-        run: |
-          cl /nologo /W3 /EHsc /O2 /DUNICODE /D_UNICODE /utf-8 appmain.cpp /Fe:appmain.exe user32.lib gdi32.lib
+struct ChatMessage {
+    int speaker;
+    wchar_t text[kMaxTextLength];
+};
 
-      - name: Upload appmain.exe artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: appmain-exe
-          path: appmain.exe
+struct LayoutRects {
+    RECT header;
+    RECT log;
+    RECT quick;
+    RECT input;
+    RECT send;
+};
+
+ChatMessage g_messages[kMaxMessages];
+int g_messageCount = 0;
+
+wchar_t g_inputText[kMaxInputLength] = { L'\0' };
+int g_inputLength = 0;
+
+int g_replyCount = 0;
+unsigned int g_rngState = 0x13579BDFu;
+
+unsigned int NextRandom() {
+    g_rngState ^= (g_rngState << 13);
+    g_rngState ^= (g_rngState >> 17);
+    g_rngState ^= (g_rngState << 5);
+    return g_rngState;
+}
+
+void CopyWideSafe(wchar_t* dest, int destCapacity, const wchar_t* src) {
+    if (dest == NULL || destCapacity <= 0) {
+        return;
+    }
+    if (src == NULL) {
+        dest[0] = L'\0';
+        return;
+    }
+    int i = 0;
+    while (i < destCapacity - 1 && src[i] != L'\0') {
+        dest[i] = src[i];
+        ++i;
+    }
+    dest[i] = L'\0';
+}
+
+void FormatWideSafe(wchar_t* dest, int destCapacity, const wchar_t* fmt, ...) {
+    if (dest == NULL || destCapacity <= 0 || fmt == NULL) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    const int written = _vsnwprintf(dest, static_cast<size_t>(destCapacity - 1), fmt, args);
+    va_end(args);
+
+    if (written < 0) {
+        dest[0] = L'\0';
+    } else {
+        dest[destCapacity - 1] = L'\0';
+    }
+}
+
+void AppendMessage(int speaker, const wchar_t* text) {
+    if (text == NULL || text[0] == L'\0') {
+        return;
+    }
+    if (g_messageCount < 0) {
+        g_messageCount = 0;
+    }
+    if (g_messageCount >= kMaxMessages) {
+        for (int i = 1; i < kMaxMessages; ++i) {
+            g_messages[i - 1] = g_messages[i];
+        }
+        g_messageCount = kMaxMessages - 1;
+    }
+    g_messages[g_messageCount].speaker = speaker;
+    CopyWideSafe(g_messages[g_messageCount].text, kMaxTextLength, text);
+    ++g_messageCount;
+}
+
+bool ContainsWide(const wchar_t* haystack, const wchar_t* needle) {
+    if (haystack == NULL || needle == NULL || needle[0] == L'\0') {
+        return false;
+    }
+    return wcsstr(haystack, needle) != NULL;
+}
+
+bool TryEvaluateArithmetic(const wchar_t* input, wchar_t* output, int outputCapacity) {
+    if (input == NULL || output == NULL || outputCapacity <= 1) {
+        return false;
+    }
+
+    double left = 0.0;
+    double right = 0.0;
+    wchar_t op = L'\0';
+
+    if (swscanf(input, L" %lf %lc %lf", &left, &op, &right) != 3) {
+        return false;
+    }
+
+    if (op == L'+') {
+        FormatWideSafe(output, outputCapacity, L"%.6g です。", left + right);
+        return true;
+    }
+    if (op == L'-') {
+        FormatWideSafe(output, outputCapacity, L"%.6g です。", left - right);
+        return true;
+    }
+    if (op == L'*' || op == L'x' || op == L'X') {
+        FormatWideSafe(output, outputCapacity, L"%.6g です。", left * right);
+        return true;
+    }
+    if (op == L'/') {
+        if (right == 0.0) {
+            CopyWideSafe(output, outputCapacity, L"0 では割れません。");
+            return true;
+        }
+        FormatWideSafe(output, outputCapacity, L"%.6g です。", left / right);
+        return true;
+    }
+
+    return false;
+}
+
+void BuildReply(const wchar_t* input, wchar_t* reply, int replyCapacity) {
+    if (reply == NULL || replyCapacity <= 1) {
+        return;
+    }
+
+    ++g_replyCount;
+    g_rngState ^= static_cast<unsigned int>(g_replyCount) * 2654435761u ^ GetTickCount();
+    const unsigned int r = NextRandom();
+
+    if (TryEvaluateArithmetic(input, reply, replyCapacity)) {
+        return;
+    }
+
+    if (ContainsWide(input, L"クリア") || ContainsWide(input, L"clear")) {
+        g_messageCount = 0;
+        CopyWideSafe(reply, replyCapacity, L"履歴を消去しました。");
+        return;
+    }
+
+    if (ContainsWide(input, L"時刻") || ContainsWide(input, L"時間") || ContainsWide(input, L"何時")) {
+        SYSTEMTIME st;
+        ZeroMemory(&st, sizeof(st));
+        GetLocalTime(&st);
+        FormatWideSafe(
+            reply,
+            replyCapacity,
+            L"現在時刻は %04d/%02d/%02d %02d:%02d:%02d です。",
+            static_cast<int>(st.wYear),
+            static_cast<int>(st.wMonth),
+            static_cast<int>(st.wDay),
+            static_cast<int>(st.wHour),
+            static_cast<int>(st.wMinute),
+            static_cast<int>(st.wSecond)
+        );
+        return;
+    }
+
+    if (ContainsWide(input, L"状態") || ContainsWide(input, L"メモリ")) {
+        MEMORYSTATUS ms;
+        ZeroMemory(&ms, sizeof(ms));
+        ms.dwLength = sizeof(ms);
+        GlobalMemoryStatus(&ms);
+        FormatWideSafe(
+            reply,
+            replyCapacity,
+            L"空き物理メモリ: %lu KB / 応答回数: %d",
+            static_cast<unsigned long>(ms.dwAvailPhys / 1024),
+            g_replyCount
+        );
+        return;
+    }
+
+    if (ContainsWide(input, L"？") || ContainsWide(input, L"?") || ContainsWide(input, L"なぜ") || ContainsWide(input, L"どう")) {
+        static const wchar_t* const kQuestionReplies[3] = {
+            L"前提条件によって答えが変わります。どの環境や条件を想定していますか？",
+            L"まずは一番優先したい目的を 1 つ決めると整理しやすくなります。",
+            L"具体的な動きや期待する結果を教えてもらえれば、そこに絞って考えられます。"
+        };
+        CopyWideSafe(reply, replyCapacity, kQuestionReplies[r % 3]);
+        return;
+    }
+
+    static const wchar_t* const kGeneralReplies[4] = {
+        L"了解しました。その内容で次に進めたいことはありますか？",
+        L"なるほど。もう少し詳しい条件ややりたいことを教えてください。",
+        L"受け取りました。別の視点や確認したい点があれば続けてどうぞ。",
+        L"その方向で進める場合、まずはどこから手をつけるのがよさそうですか？"
+    };
+    CopyWideSafe(reply, replyCapacity, kGeneralReplies[r % 4]);
+}
+
+void SubmitInput(HWND hwnd, const wchar_t* text) {
+    if (hwnd == NULL || text == NULL || text[0] == L'\0') {
+        return;
+    }
+
+    AppendMessage(SPEAKER_USER, text);
+
+    wchar_t reply[kMaxTextLength];
+    BuildReply(text, reply, kMaxTextLength);
+    AppendMessage(SPEAKER_AI, reply);
+
+    g_inputText[0] = L'\0';
+    g_inputLength = 0;
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+void ComputeLayout(HWND hwnd, LayoutRects& out) {
+    RECT client;
+    ZeroMemory(&client, sizeof(client));
+    GetClientRect(hwnd, &client);
+
+    int w = client.right - client.left;
+    int h = client.bottom - client.top;
+    if (w < 120) {
+        w = 120;
+    }
+    if (h < 160) {
+        h = 160;
+    }
+
+    out.header.left = kMargin;
+    out.header.top = kMargin;
+    out.header.right = w - kMargin;
+    out.header.bottom = kMargin + kHeaderHeight;
+
+    const int inputTop = h - kMargin - kInputBarHeight;
+    const int quickTop = inputTop - kMargin - kQuickBarHeight;
+
+    out.quick.left = kMargin;
+    out.quick.top = quickTop;
+    out.quick.right = w - kMargin;
+    out.quick.bottom = quickTop + kQuickBarHeight;
+
+    int sendWidth = kSendButtonWidth;
+    if (sendWidth > (w - kMargin * 3) / 2) {
+        sendWidth = (w - kMargin * 3) / 2;
+    }
+    if (sendWidth < 32) {
+        sendWidth = 32;
+    }
+
+    out.send.left = w - kMargin - sendWidth;
+    out.send.top = inputTop;
+    out.send.right = w - kMargin;
+    out.send.bottom = inputTop + kInputBarHeight;
+
+    out.input.left = kMargin;
+    out.input.top = inputTop;
+    out.input.right = out.send.left - kMargin;
+    if (out.input.right < out.input.left + 20) {
+        out.input.right = out.input.left + 20;
+    }
+    out.input.bottom = inputTop + kInputBarHeight;
+
+    out.log.left = kMargin;
+    out.log.top = out.header.bottom + kMargin;
+    out.log.right = w - kMargin;
+    out.log.bottom = quickTop - kMargin;
+    if (out.log.bottom < out.log.top + 16) {
+        out.log.bottom = out.log.top + 16;
+    }
+}
+
+void RenderWindow(HWND hwnd, HDC hdc) {
+    if (hwnd == NULL || hdc == NULL) {
+        return;
+    }
+
+    RECT client;
+    ZeroMemory(&client, sizeof(client));
+    GetClientRect(hwnd, &client);
+
+    HBRUSH bgBrush = CreateSolidBrush(RGB(20, 22, 26));
+    if (bgBrush != NULL) {
+        FillRect(hdc, &client, bgBrush);
+        DeleteObject(bgBrush);
+    }
+
+    LayoutRects rc;
+    ComputeLayout(hwnd, rc);
+
+    const int prevBkMode = SetBkMode(hdc, TRANSPARENT);
+    const COLORREF prevTextColor = GetTextColor(hdc);
+
+    SetTextColor(hdc, RGB(140, 210, 255));
+    DrawTextW(hdc, L"appmain (CE 6.0 / SH-5)", -1, &rc.header, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    int y = rc.log.bottom;
+    const int calcWidth = (rc.log.right - rc.log.left - 8 > 20) ? (rc.log.right - rc.log.left - 8) : 20;
+
+    for (int i = g_messageCount - 1; i >= 0; --i) {
+        if (i < 0 || i >= kMaxMessages) {
+            break;
+        }
+        wchar_t line[kMaxTextLength + 16];
+        const wchar_t* prefix = (g_messages[i].speaker == SPEAKER_USER) ? L"YOU: " : L"AI: ";
+        FormatWideSafe(line, kMaxTextLength + 16, L"%ls%ls", prefix, g_messages[i].text);
+
+        RECT calc;
+        calc.left = 0;
+        calc.top = 0;
+        calc.right = calcWidth;
+        calc.bottom = 0;
+        DrawTextW(hdc, line, -1, &calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+
+        int lineHeight = calc.bottom - calc.top;
+        if (lineHeight < 18) {
+            lineHeight = 18;
+        }
+
+        y -= lineHeight;
+        if (y < rc.log.top) {
+            break;
+        }
+
+        RECT itemRect;
+        itemRect.left = rc.log.left + 4;
+        itemRect.top = y;
+        itemRect.right = rc.log.right - 4;
+        itemRect.bottom = y + lineHeight;
+
+        SetTextColor(
+            hdc,
+            (g_messages[i].speaker == SPEAKER_USER) ? RGB(170, 225, 255) : RGB(240, 240, 240)
+        );
+        DrawTextW(hdc, line, -1, &itemRect, DT_LEFT | DT_WORDBREAK);
+        y -= 4;
+    }
+
+    static const wchar_t* const kQuickLabels[4] = { L"状態", L"時刻", L"12 + 34", L"クリア" };
+    const int quickCount = 4;
+    const int totalQuickWidth = rc.quick.right - rc.quick.left - kMargin * (quickCount - 1);
+    const int quickWidth = (totalQuickWidth > quickCount * 16) ? (totalQuickWidth / quickCount) : 16;
+
+    for (int i = 0; i < quickCount; ++i) {
+        RECT btn;
+        btn.left = rc.quick.left + i * (quickWidth + kMargin);
+        btn.top = rc.quick.top;
+        btn.right = btn.left + quickWidth;
+        btn.bottom = rc.quick.bottom;
+
+        Rectangle(hdc, btn.left, btn.top, btn.right, btn.bottom);
+        SetTextColor(hdc, RGB(255, 255, 255));
+        DrawTextW(hdc, kQuickLabels[i], -1, &btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    Rectangle(hdc, rc.input.left, rc.input.top, rc.input.right, rc.input.bottom);
+    RECT inputTextRect;
+    inputTextRect.left = rc.input.left + 6;
+    inputTextRect.top = rc.input.top;
+    inputTextRect.right = rc.input.right - 6;
+    inputTextRect.bottom = rc.input.bottom;
+
+    SetTextColor(hdc, RGB(255, 255, 255));
+    DrawTextW(
+        hdc,
+        (g_inputLength > 0) ? g_inputText : L"入力してください",
+        -1,
+        &inputTextRect,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE
+    );
+
+    Rectangle(hdc, rc.send.left, rc.send.top, rc.send.right, rc.send.bottom);
+    SetTextColor(hdc, RGB(255, 255, 255));
+    DrawTextW(hdc, L"送信", -1, &rc.send, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SetTextColor(hdc, prevTextColor);
+    SetBkMode(hdc, prevBkMode);
+}
+
+void HandleLeftButtonDown(HWND hwnd, int x, int y) {
+    if (hwnd == NULL) {
+        return;
+    }
+
+    LayoutRects rc;
+    ComputeLayout(hwnd, rc);
+
+    POINT pt;
+    pt.x = x;
+    pt.y = y;
+
+    if (PtInRect(&rc.send, pt)) {
+        if (g_inputLength > 0) {
+            SubmitInput(hwnd, g_inputText);
+        } else {
+            SubmitInput(hwnd, L"状態");
+        }
+        return;
+    }
+
+    if (PtInRect(&rc.quick, pt)) {
+        static const wchar_t* const kQuickCommands[4] = { L"状態", L"時刻", L"12 + 34", L"クリア" };
+        const int quickCount = 4;
+        const int totalQuickWidth = rc.quick.right - rc.quick.left - kMargin * (quickCount - 1);
+        const int quickWidth = (totalQuickWidth > quickCount * 16) ? (totalQuickWidth / quickCount) : 16;
+
+        for (int i = 0; i < quickCount; ++i) {
+            RECT btn;
+            btn.left = rc.quick.left + i * (quickWidth + kMargin);
+            btn.top = rc.quick.top;
+            btn.right = btn.left + quickWidth;
+            btn.bottom = rc.quick.bottom;
+
+            if (PtInRect(&btn, pt)) {
+                SubmitInput(hwnd, kQuickCommands[i]);
+                return;
+            }
+        }
+    }
+}
+
+LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE:
+        AppendMessage(SPEAKER_AI, L"起動しました。メッセージを入力するか下のボタンを押してください。");
+        return 0;
+
+    case WM_CHAR: {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch == L'\r' || ch == L'\n') {
+            if (g_inputLength > 0) {
+                SubmitInput(hwnd, g_inputText);
+            }
+        } else if (ch == L'\b') {
+            if (g_inputLength > 0) {
+                --g_inputLength;
+                g_inputText[g_inputLength] = L'\0';
+                InvalidateRect(hwnd, NULL, TRUE);
+            }
+        } else if (ch >= 32 && g_inputLength < kMaxInputLength - 1) {
+            g_inputText[g_inputLength] = ch;
+            ++g_inputLength;
+            g_inputText[g_inputLength] = L'\0';
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+        HandleLeftButtonDown(hwnd, static_cast<int>(LOWORD(lParam)), static_cast<int>(HIWORD(lParam)));
+        return 0;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        ZeroMemory(&ps, sizeof(ps));
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (hdc != NULL) {
+            RenderWindow(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+        }
+        return 0;
+    }
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+int WINAPI WinMain(
+    HINSTANCE hInstance,
+    HINSTANCE hPrevInstance,
+    LPWSTR lpCmdLine,
+    int nCmdShow) {
+    UNREFERENCED_PARAMETER(hPrevInstance);
+    UNREFERENCED_PARAMETER(lpCmdLine);
+    UNREFERENCED_PARAMETER(nCmdShow);
+
+    if (hInstance == NULL) {
+        hInstance = GetModuleHandleW(NULL);
+    }
+
+    const wchar_t* className = L"AppMainCe6Sh5WindowClass";
+    WNDCLASSW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = className;
+
+    if (RegisterClassW(&wc) == 0) {
+        return 1;
+    }
+
+    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+    int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+    if (screenWidth <= 0) {
+        screenWidth = 480;
+    }
+    if (screenHeight <= 0) {
+        screenHeight = 272;
+    }
+
+    HWND hwnd = CreateWindowExW(
+        0,
+        className,
+        L"appmain",
+        WS_POPUP | WS_VISIBLE,
+        0,
+        0,
+        screenWidth,
+        screenHeight,
+        NULL,
+        NULL,
+        hInstance,
+        NULL
+    );
+
+    if (hwnd == NULL) {
+        return 1;
+    }
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    ZeroMemory(&msg, sizeof(msg));
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    return static_cast<int>(msg.wParam);
+}
