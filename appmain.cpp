@@ -61,7 +61,11 @@ void FormatWideString(wchar_t* dest, size_t destCapacity, const wchar_t* format,
     }
     va_list args;
     va_start(args, format);
+#if defined(__GNUC__)
+    vswprintf(dest, destCapacity, format, args);
+#else
     _vsnwprintf(dest, destCapacity - 1, format, args);
+#endif
     va_end(args);
     dest[destCapacity - 1] = L'\0';
 }
@@ -407,7 +411,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
 } // namespace
 
-int WINAPI wWinMain(
+// Windows CE is Unicode-only, and its entry point is called WinMain
+// even though the command line is wide. Desktop Windows built with
+// UNICODE expects the same function to be named wWinMain instead.
+#if defined(_WIN32_WCE)
+#define APPMAIN_ENTRY_POINT WinMain
+#else
+#define APPMAIN_ENTRY_POINT wWinMain
+#endif
+
+int WINAPI APPMAIN_ENTRY_POINT(
     HINSTANCE hInstance,
     HINSTANCE hPrevInstance,
     LPWSTR lpCmdLine,
