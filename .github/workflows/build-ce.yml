@@ -1,0 +1,29 @@
+name: Build appmain.exe for Windows CE (ARM)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ce:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/enlyze/windows-ce-build-environment-arm:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile appmain.cpp for Windows CE (ARM)
+        run: |
+          arm-mingw32ce-g++ -std=c++17 -O2 -Wall -mwindows \
+            -DUNICODE -D_UNICODE -D_WIN32_WCE=0x0600 \
+            -static-libgcc -static-libstdc++ \
+            -o appmain-ce.exe appmain.cpp
+
+      - name: Upload appmain-ce.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appmain-ce-exe
+          path: appmain-ce.exe
