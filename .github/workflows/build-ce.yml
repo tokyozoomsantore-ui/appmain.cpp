@@ -17,7 +17,7 @@ jobs:
 
       - name: Compile appmain.cpp for Windows CE (ARM)
         run: |
-          arm-mingw32ce-g++ -std=c++17 -O2 -Wall -mwindows \
+          arm-mingw32ce-g++ -std=c++17 -O2 -Wall \
             -DUNICODE -D_UNICODE -D_WIN32_WCE=0x0600 \
             -static-libgcc -static-libstdc++ \
             -o appmain-ce.exe appmain.cpp
