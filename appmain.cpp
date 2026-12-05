@@ -61,11 +61,10 @@ void FormatWideString(wchar_t* dest, size_t destCapacity, const wchar_t* format,
     }
     va_list args;
     va_start(args, format);
-#if defined(__GNUC__)
-    vswprintf(dest, destCapacity, format, args);
-#else
+    // _vsnwprintf exists in MSVC and in the MinGW/CE runtimes (the CE
+    // runtime does not declare the C99 vswprintf), so use it everywhere
+    // and always force termination.
     _vsnwprintf(dest, destCapacity - 1, format, args);
-#endif
     va_end(args);
     dest[destCapacity - 1] = L'\0';
 }
